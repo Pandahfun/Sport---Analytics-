@@ -1,7 +1,8 @@
 import asyncio
 import logging
 import os
-from collections import defaultdict
+import time
+from collections import Counter, defaultdict
 from datetime import date, timedelta
 
 import aiohttp
@@ -10,159 +11,209 @@ from aiogram.filters import CommandStart
 from aiogram.types import CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-TOKEN = os.getenv("BOT_TOKEN")  # токен від @BotFather
-API = "https://www.thesportsdb.com/api/v1/json/3"  # 3 = безкоштовний тестовий ключ
+TOKEN = os.getenv("BOT_TOKEN")
+API_KEY = os.getenv("API_FOOTBALL_KEY")
+API_HOST = os.getenv("API_FOOTBALL_HOST", "v3.football.api-sports.io")
+TZ = os.getenv("TIMEZONE", "Europe/Kyiv")
 
-SPORTS = {
-    "Soccer": "⚽ Футбол",
-    "Basketball": "🏀 Баскетбол",
-    "Ice Hockey": "🏒 Хокей",
-    "Tennis": "🎾 Теніс",
-    "Fighting": "🥊 Єдиноборства",
-    "American Football": "🏈 Амер. футбол",
-    "Baseball": "⚾ Бейсбол",
-}
+# id топ-ліг в API-Football: ЛЧ, ЛЄ, ЛК, АПЛ, Ла Ліга, Серія А, Бундесліга, Ліга 1, УПЛ
+TOP_LEAGUES = {2, 3, 848, 39, 140, 135, 78, 61, 333}
 DAYS = {0: "Сьогодні", 1: "Завтра", 2: "Післязавтра"}
+CACHE_TTL = 600  # сек. Економимо ліміт запитів (100/добу на free)
 
 dp = Dispatcher()
-state: dict[int, dict] = defaultdict(dict)  # стан кожного користувача
+state: dict[int, dict] = defaultdict(dict)
+cache: dict[str, tuple[float, list]] = {}
 
 
-async def fetch_events(sport: str, day: date) -> list[dict]:
-    url = f"{API}/eventsday.php"
-    params = {"d": day.isoformat(), "s": sport}
-    async with aiohttp.ClientSession() as session:
-        async with session.get(url, params=params, timeout=15) as r:
+def headers() -> dict:
+    if "rapidapi" in API_HOST:
+        return {"x-rapidapi-key": API_KEY, "x-rapidapi-host": API_HOST}
+    return {"x-apisports-key": API_KEY}
+
+
+async def fetch_fixtures(day: date) -> list[dict]:
+    key = day.isoformat()
+    hit = cache.get(key)
+    if hit and time.time() - hit[0] < CACHE_TTL:
+        return hit[1]
+
+    url = f"https://{API_HOST}/fixtures"
+    params = {"date": key, "timezone": TZ}
+    async with aiohttp.ClientSession(headers=headers()) as s:
+        async with s.get(url, params=params, timeout=20) as r:
             data = await r.json()
-    return data.get("events") or []
 
+    errors = data.get("errors")
+    if errors:  # API повертає 200 навіть з помилкою
+        raise RuntimeError(str(errors))
 
-def sports_kb():
-    kb = InlineKeyboardBuilder()
-    for key, title in SPORTS.items():
-        kb.button(text=title, callback_data=f"s:{key}")
-    kb.adjust(2)
-    return kb.as_markup()
+    items = data.get("response", [])
+    cache[key] = (time.time(), items)
+    return items
 
 
 def days_kb():
     kb = InlineKeyboardBuilder()
-    for offset, title in DAYS.items():
-        kb.button(text=title, callback_data=f"d:{offset}")
-    kb.button(text="⬅️ Назад", callback_data="restart")
-    kb.adjust(3, 1)
+    for off, title in DAYS.items():
+        kb.button(text=title, callback_data=f"d:{off}")
+    kb.adjust(3)
+    return kb.as_markup()
+
+
+def countries_kb(countries: list[str], has_top: bool):
+    kb = InlineKeyboardBuilder()
+    if has_top:
+        kb.button(text="⭐ Топ-ліги", callback_data="top")
+    kb.button(text="📋 Усі матчі", callback_data="all")
+    for i, c in enumerate(countries):
+        kb.button(text=c, callback_data=f"c:{i}")
+    kb.button(text="🔄 Інший день", callback_data="restart")
+    kb.adjust(2, 2)
     return kb.as_markup()
 
 
 def leagues_kb(leagues: list[str]):
     kb = InlineKeyboardBuilder()
-    kb.button(text="📋 Усі ліги", callback_data="l:all")
+    kb.button(text="📋 Усі ліги країни", callback_data="l:all")
     for i, name in enumerate(leagues):
         kb.button(text=name[:40], callback_data=f"l:{i}")
-    kb.button(text="🔄 Почати спочатку", callback_data="restart")
+    kb.button(text="⬅️ До країн", callback_data="back")
     kb.adjust(1)
     return kb.as_markup()
 
 
-def format_events(events: list[dict]) -> list[str]:
-    """Групує по лігах і ріже на повідомлення < 4096 символів."""
+def format_fixtures(items: list[dict]) -> list[str]:
     by_league = defaultdict(list)
-    for e in events:
-        by_league[e.get("strLeague") or "Інше"].append(e)
+    for f in items:
+        lg = f["league"]
+        by_league[f"{lg['country']} — {lg['name']}"].append(f)
 
-    chunks, current = [], ""
-    for league, items in by_league.items():
+    chunks, cur = [], ""
+    for league, fx in by_league.items():
         block = f"🏆 <b>{league}</b>\n"
-        for e in sorted(items, key=lambda x: x.get("strTime") or ""):
-            t = (e.get("strTime") or "--:--")[:5]
-            name = e.get("strEvent") or "—"
-            block += f"  {t}  {name}\n"
+        for f in sorted(fx, key=lambda x: x["fixture"]["timestamp"]):
+            t = f["fixture"]["date"][11:16]
+            h, a = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
+            gh, ga = f["goals"]["home"], f["goals"]["away"]
+            st = f["fixture"]["status"]["short"]
+            score = f" <b>{gh}:{ga}</b>" if gh is not None else ""
+            live = " 🔴" if st in ("1H", "HT", "2H", "ET", "P", "LIVE") else ""
+            block += f"  {t}  {h} — {a}{score}{live}\n"
         block += "\n"
-        if len(current) + len(block) > 3800:
-            chunks.append(current)
-            current = ""
-        current += block
-    if current:
-        chunks.append(current)
+        if len(cur) + len(block) > 3800:
+            chunks.append(cur)
+            cur = ""
+        cur += block
+    if cur:
+        chunks.append(cur)
     return chunks
+
+
+async def send_matches(c: CallbackQuery, items: list[dict]):
+    if not items:
+        return await c.message.answer("Матчів не знайдено.")
+    for chunk in format_fixtures(items):
+        await c.message.answer(chunk, parse_mode="HTML")
 
 
 @dp.message(CommandStart())
 async def start(m: Message):
     state[m.from_user.id].clear()
-    await m.answer("Привіт! Обери вид спорту:", reply_markup=sports_kb())
+    await m.answer("⚽ На який день показати матчі?", reply_markup=days_kb())
 
 
 @dp.callback_query(F.data == "restart")
 async def restart(c: CallbackQuery):
     state[c.from_user.id].clear()
-    await c.message.edit_text("Обери вид спорту:", reply_markup=sports_kb())
-    await c.answer()
-
-
-@dp.callback_query(F.data.startswith("s:"))
-async def pick_sport(c: CallbackQuery):
-    sport = c.data[2:]
-    state[c.from_user.id]["sport"] = sport
-    await c.message.edit_text(
-        f"{SPORTS[sport]}\nНа який день?", reply_markup=days_kb()
-    )
+    await c.message.edit_text("⚽ На який день показати матчі?", reply_markup=days_kb())
     await c.answer()
 
 
 @dp.callback_query(F.data.startswith("d:"))
 async def pick_day(c: CallbackQuery):
-    st = state[c.from_user.id]
-    if "sport" not in st:
-        return await c.answer("Натисни /start", show_alert=True)
-
     day = date.today() + timedelta(days=int(c.data[2:]))
     await c.answer("Завантажую…")
     try:
-        events = await fetch_events(st["sport"], day)
+        items = await fetch_fixtures(day)
     except Exception as ex:
         logging.exception(ex)
         return await c.message.edit_text(
-            "Не вдалося отримати дані 😕 Спробуй пізніше.", reply_markup=days_kb()
+            f"Помилка API 😕\n<code>{str(ex)[:300]}</code>",
+            parse_mode="HTML",
+            reply_markup=days_kb(),
         )
-
-    if not events:
+    if not items:
         return await c.message.edit_text(
-            f"На {day:%d.%m.%Y} подій не знайдено.", reply_markup=days_kb()
+            f"На {day:%d.%m.%Y} матчів немає.", reply_markup=days_kb()
         )
 
-    leagues = sorted({e.get("strLeague") or "Інше" for e in events})
-    st.update(events=events, leagues=leagues, day=day)
+    counts = Counter(f["league"]["country"] for f in items)
+    countries = [name for name, _ in counts.most_common(30)]
+    state[c.from_user.id] = {"items": items, "countries": countries, "day": day}
+    has_top = any(f["league"]["id"] in TOP_LEAGUES for f in items)
     await c.message.edit_text(
-        f"Знайдено подій: {len(events)} ({day:%d.%m.%Y}).\nОбери лігу:",
-        reply_markup=leagues_kb(leagues),
+        f"{day:%d.%m.%Y}: матчів — {len(items)}.\nОбери фільтр:",
+        reply_markup=countries_kb(countries, has_top),
     )
+
+
+@dp.callback_query(F.data == "back")
+async def back(c: CallbackQuery):
+    st = state[c.from_user.id]
+    if "items" not in st:
+        return await c.answer("Натисни /start", show_alert=True)
+    has_top = any(f["league"]["id"] in TOP_LEAGUES for f in st["items"])
+    await c.message.edit_text(
+        "Обери фільтр:", reply_markup=countries_kb(st["countries"], has_top)
+    )
+    await c.answer()
+
+
+@dp.callback_query(F.data.in_({"top", "all"}))
+async def top_or_all(c: CallbackQuery):
+    st = state[c.from_user.id]
+    if "items" not in st:
+        return await c.answer("Натисни /start", show_alert=True)
+    items = st["items"]
+    if c.data == "top":
+        items = [f for f in items if f["league"]["id"] in TOP_LEAGUES]
+    await c.answer()
+    await send_matches(c, items)
+
+
+@dp.callback_query(F.data.startswith("c:"))
+async def pick_country(c: CallbackQuery):
+    st = state[c.from_user.id]
+    if "items" not in st:
+        return await c.answer("Натисни /start", show_alert=True)
+    country = st["countries"][int(c.data[2:])]
+    items = [f for f in st["items"] if f["league"]["country"] == country]
+    leagues = sorted({f["league"]["name"] for f in items})
+    st.update(country=country, leagues=leagues)
+    await c.message.edit_text(
+        f"{country}: обери лігу", reply_markup=leagues_kb(leagues)
+    )
+    await c.answer()
 
 
 @dp.callback_query(F.data.startswith("l:"))
 async def pick_league(c: CallbackQuery):
     st = state[c.from_user.id]
-    if "events" not in st:
+    if "country" not in st:
         return await c.answer("Натисни /start", show_alert=True)
-
-    choice = c.data[2:]
-    events = st["events"]
-    if choice != "all":
-        league = st["leagues"][int(choice)]
-        events = [e for e in events if (e.get("strLeague") or "Інше") == league]
-
+    items = [f for f in st["items"] if f["league"]["country"] == st["country"]]
+    if c.data[2:] != "all":
+        name = st["leagues"][int(c.data[2:])]
+        items = [f for f in items if f["league"]["name"] == name]
     await c.answer()
-    for chunk in format_events(events):
-        await c.message.answer(chunk, parse_mode="HTML")
-    await c.message.answer(
-        "Час вказано за UTC. Що далі?", reply_markup=leagues_kb(st["leagues"])
-    )
+    await send_matches(c, items)
 
 
 async def main():
     logging.basicConfig(level=logging.INFO)
-    if not TOKEN:
-        raise SystemExit("Не задано BOT_TOKEN")
+    if not TOKEN or not API_KEY:
+        raise SystemExit("Задай BOT_TOKEN і API_FOOTBALL_KEY")
     bot = Bot(TOKEN)
     await dp.start_polling(bot)
 

@@ -1,16 +1,17 @@
-# Sports Events Telegram Bot
+# Football Events Telegram Bot (API-Football)
 
-Бот показує спортивні події за обраним видом спорту, датою та лігою (дані: TheSportsDB).
+Фільтри: день → топ-ліги / країна → ліга.
 
-## Локальний запуск
-```
-pip install -r requirements.txt
-export BOT_TOKEN="токен"
-python bot.py
-```
+## Змінні оточення
+| Змінна | Обов'язкова | Значення |
+|---|---|---|
+| BOT_TOKEN | так | токен від @BotFather |
+| API_FOOTBALL_KEY | так | ключ з dashboard.api-football.com |
+| API_FOOTBALL_HOST | ні | v3.football.api-sports.io (за замовчуванням) |
+| TIMEZONE | ні | Europe/Kyiv (за замовчуванням) |
 
-## Деплой на Railway
-1. Залий репозиторій на GitHub.
-2. Railway → New Project → Deploy from GitHub repo.
-3. Variables → додай `BOT_TOKEN`.
-4. Деплой запуститься автоматично (`python bot.py`).
+## Запуск
+pip install -r requirements.txt && python bot.py
+
+## Railway
+Deploy from GitHub repo → Variables → додати змінні вище.

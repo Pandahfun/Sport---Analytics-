@@ -1,10 +1,11 @@
 import asyncio
 import html
+import json
 import logging
 import os
 import time
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
@@ -50,12 +51,20 @@ KIND_BUTTONS = {
     "NL": "🔵 Без поразок",
 }
 CACHE_TTL = 600
-LONG_TTL = 6 * 3600
-DEEP_LIMIT = 12  # макс. команд для точного підрахунку серії за раз
+HISTORY_DAYS = int(env("HISTORY_DAYS", "35"))  # скільки днів історії збираємо
+HISTORY_FILE = env("HISTORY_FILE", "history.json")
+REQUEST_GAP = float(env("REQUEST_GAP", "6.5"))  # пауза між запитами (ліміт ~10/хв на free)
+DAILY_BUDGET = int(env("DAILY_BUDGET", "70"))  # скільки запитів на добу може з'їсти завантажувач
+STALE_AFTER = 6 * 3600  # вчора/сьогодні оновлюємо раз на 6 год
 
 dp = Dispatcher()
 state: dict[int, dict] = defaultdict(dict)
 cache: dict[str, tuple[float, object]] = {}
+history: dict[str, list] = {}  # "2026-12-01" -> компактні завершені матчі
+refreshed: dict[str, float] = {}
+history_status = {"running": False, "loaded": 0, "total": 0, "error": None, "floor": None}
+api_calls = {"day": "", "n": 0}
+bg_tasks: set = set()
 ai_last: dict[int, float] = {}  # антиспам для AI-кнопки
 AI_COOLDOWN = 30  # сек.
 AI_MAX_TEAMS = 20
@@ -68,7 +77,15 @@ def headers() -> dict:
     return {"x-apisports-key": API_KEY}
 
 
+def count_call():
+    today = datetime.now(timezone.utc).date().isoformat()
+    if api_calls["day"] != today:
+        api_calls["day"], api_calls["n"] = today, 0
+    api_calls["n"] += 1
+
+
 async def api_get(path: str, params: dict) -> list:
+    count_call()
     url = f"https://{API_HOST}/{path}"
     timeout = aiohttp.ClientTimeout(total=20)
     async with aiohttp.ClientSession(headers=headers()) as s:
@@ -97,11 +114,6 @@ async def fetch_fixtures(day: date) -> list[dict]:
 
 
 # ---------- Алгоритм серій ----------
-def current_season() -> int:
-    t = date.today()
-    return t.year if t.month >= 7 else t.year - 1
-
-
 def streak_len(seq, kind: str) -> int:
     """Скільки останніх матчів підряд підходять під тип серії.
     seq — результати від старих до нових, напр. 'WLLDL'."""
@@ -120,77 +132,169 @@ def streak_len(seq, kind: str) -> int:
     return n
 
 
-async def league_forms(league_id: int, season: int) -> list[dict]:
-    res = await cached(
-        f"st:{league_id}:{season}",
-        LONG_TTL,
-        lambda: api_get("standings", {"league": league_id, "season": season}),
-    )
-    teams = []
-    for r in res:
-        for group in r["league"]["standings"]:
-            for t in group:
-                teams.append(
-                    {
-                        "id": t["team"]["id"],
-                        "name": t["team"]["name"],
-                        "form": t.get("form") or "",
-                        "league": STREAK_LEAGUES.get(league_id, r["league"]["name"]),
-                    }
-                )
-    return teams
+# ---------- Історія матчів (обхід обмежень free-плану) ----------
+def res_letter(winner) -> str:
+    return "W" if winner is True else "L" if winner is False else "D"
 
 
-async def team_results(team_id: int) -> list[str]:
-    """Результати останніх матчів команди у всіх турнірах (старі → нові)."""
-    fx = await cached(
-        f"tf:{team_id}",
-        LONG_TTL,
-        lambda: api_get("fixtures", {"team": team_id, "last": 20}),
-    )
-    fx = [f for f in fx if f["fixture"]["status"]["short"] in ("FT", "AET", "PEN")]
-    fx.sort(key=lambda f: f["fixture"]["timestamp"])
+def compact(items: list[dict]) -> list[list]:
+    """Лишаємо тільки завершені матчі й мінімум полів (економимо пам'ять)."""
     out = []
-    for f in fx:
-        home, away = f["teams"]["home"], f["teams"]["away"]
-        side = home if home["id"] == team_id else away
-        w = side["winner"]
-        out.append("W" if w is True else "L" if w is False else "D")
+    for f in items:
+        if f["fixture"]["status"]["short"] not in ("FT", "AET", "PEN"):
+            continue
+        h, a = f["teams"]["home"], f["teams"]["away"]
+        out.append(
+            [
+                f["fixture"]["timestamp"],
+                f["league"]["id"],
+                h["id"], h["name"],
+                a["id"], a["name"],
+                res_letter(h["winner"]), res_letter(a["winner"]),
+            ]
+        )
     return out
 
 
-async def find_streaks(kind: str, min_len: int):
-    season = current_season()
-    found, errors = [], []
+def load_history():
+    try:
+        with open(HISTORY_FILE, encoding="utf-8") as fh:
+            history.update(json.load(fh))
+        logging.info("Історія завантажена з файлу: %d днів", len(history))
+    except FileNotFoundError:
+        pass
+    except Exception as ex:
+        logging.warning("Не вдалося прочитати %s: %s", HISTORY_FILE, ex)
 
-    for lid, lname in STREAK_LEAGUES.items():
+
+def save_history():
+    try:
+        tmp = HISTORY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(history, fh, ensure_ascii=False)
+        os.replace(tmp, HISTORY_FILE)
+    except Exception as ex:
+        logging.warning("Не вдалося зберегти історію: %s", ex)
+
+
+async def load_day(d: date):
+    items = None
+    for attempt in range(2):
         try:
-            teams = await league_forms(lid, season)
-        except Exception as ex:
-            errors.append(f"{lname}: {str(ex)[:120]}")
-            continue
-        for t in teams:
-            n = streak_len(t["form"], kind)
-            if n >= min_len:
-                found.append({**t, "n": n, "plus": False})
+            items = await api_get("fixtures", {"date": d.isoformat(), "timezone": TZ})
+            break
+        except RuntimeError as ex:
+            if "rateLimit" in str(ex) and attempt == 0:
+                await asyncio.sleep(30)
+                continue
+            raise
+    history[d.isoformat()] = compact(items or [])
+    refreshed[d.isoformat()] = time.time()
+    cutoff = (date.today() - timedelta(days=HISTORY_DAYS + 3)).isoformat()
+    for k in [k for k in history if k < cutoff]:
+        del history[k]
+    save_history()
 
-    # у таблиці форма = останні 5 матчів. Якщо серія заповнила всі 5 —
-    # дорахуємо реальну довжину по всіх турнірах.
-    deep = [t for t in found if t["n"] >= 5 and t["n"] == len(t["form"])]
-    for i, t in enumerate(deep):
-        t["plus"] = True
-        if i >= DEEP_LIMIT:
-            continue
+
+async def ensure_history():
+    """Докачує відсутні дні (від нових до старих) і оновлює вчора/сьогодні."""
+    if history_status["running"]:
+        return
+    history_status["running"] = True
+    try:
+        today = date.today()
+        floor = history_status["floor"]
+        todo = []
+        for i in range(HISTORY_DAYS + 1):
+            d = today - timedelta(days=i)
+            if floor and d < floor:
+                continue
+            key = d.isoformat()
+            fresh_needed = i <= 1 and time.time() - refreshed.get(key, 0) > STALE_AFTER
+            if key not in history or fresh_needed:
+                todo.append(d)
+
+        history_status.update(loaded=0, total=len(todo))
+        for d in todo:
+            if api_calls["day"] == datetime.now(timezone.utc).date().isoformat() and api_calls["n"] >= DAILY_BUDGET:
+                history_status["error"] = "Досягнуто добовий бюджет запитів — догрузимо пізніше."
+                break
+            try:
+                await load_day(d)
+                history_status["error"] = None
+            except Exception as ex:
+                msg = str(ex)
+                history_status["error"] = msg[:300]
+                logging.warning("history %s: %s", d, msg)
+                if "plan" in msg:  # free-план не пускає на цю дату і старіші
+                    history_status["floor"] = d + timedelta(days=1)
+                break
+            history_status["loaded"] += 1
+            await asyncio.sleep(REQUEST_GAP)
+    finally:
+        history_status["running"] = False
+
+
+def kick_history():
+    if not history_status["running"]:
+        t = asyncio.create_task(ensure_history())
+        bg_tasks.add(t)
+        t.add_done_callback(bg_tasks.discard)
+
+
+async def history_loop():
+    load_history()
+    while True:
         try:
-            res = await team_results(t["id"])
-            n = streak_len(res, kind)
-            if n >= t["n"]:
-                t["n"], t["plus"] = n, False
-        except Exception as ex:
-            logging.warning("deep check failed for %s: %s", t["name"], ex)
+            await ensure_history()
+        except Exception:
+            logging.exception("history_loop")
+        await asyncio.sleep(3600)
 
+
+def find_streaks(kind: str, min_len: int) -> list[dict]:
+    results = defaultdict(list)  # team_id -> [(timestamp, W/D/L)]
+    names, home_league = {}, {}
+    for day_items in history.values():
+        for ts, lid, hid, hn, aid, an, hr, ar in day_items:
+            results[hid].append((ts, hr))
+            results[aid].append((ts, ar))
+            names[hid], names[aid] = hn, an
+            if lid in STREAK_LEAGUES:
+                home_league[hid] = home_league[aid] = lid
+
+    found = []
+    for tid, lst in results.items():
+        if tid not in home_league:  # беремо тільки команди з нашого списку ліг
+            continue
+        lst.sort()
+        seq = "".join(r for _, r in lst)
+        n = streak_len(seq, kind)
+        if n >= min_len:
+            found.append(
+                {
+                    "id": tid,
+                    "name": names[tid],
+                    "league": STREAK_LEAGUES[home_league[tid]],
+                    "n": n,
+                    "plus": n == len(seq),  # серія тягнеться до краю наших даних
+                    "form": seq[-5:],
+                }
+            )
     found.sort(key=lambda t: (-t["n"], t["league"], t["name"]))
-    return found, errors
+    return found
+
+
+def coverage_note() -> str:
+    days = sorted(history)
+    if not days:
+        return ""
+    note = f"\nℹ️ Враховано матчі за {len(days)} дн. (з {days[0][8:10]}.{days[0][5:7]}). Серії з «+» можуть бути довшими."
+    if history_status["running"]:
+        note += f"\n⏳ Історія ще догружається ({history_status['loaded']}/{history_status['total']})."
+    if history_status["error"]:
+        note += "\n⚠️ " + html.escape(history_status["error"])
+    return note
 
 
 def format_streaks(found: list[dict], kind: str) -> list[str]:
@@ -394,22 +498,24 @@ async def streak_kind(c: CallbackQuery):
 async def streak_run(c: CallbackQuery):
     _, kind, n = c.data.split(":")
     await c.answer()
-    await c.message.edit_text("⏳ Аналізую таблиці й результати…")
-    try:
-        found, errors = await find_streaks(kind, int(n))
-    except Exception as ex:
-        logging.exception(ex)
-        return await c.message.edit_text(
-            f"Помилка 😕\n<code>{html.escape(str(ex)[:300])}</code>",
-            parse_mode="HTML",
-            reply_markup=days_kb(),
-        )
+    kick_history()
 
+    if not history:
+        msg = "⏳ Історія матчів ще завантажується."
+        if history_status["running"]:
+            msg += (
+                f" Крок {history_status['loaded']}/{history_status['total']} днів."
+                "\nПерший запуск триває кілька хвилин — спробуй трохи пізніше."
+            )
+        if history_status["error"]:
+            msg += "\n⚠️ " + html.escape(history_status["error"])
+        return await c.message.edit_text(msg, reply_markup=days_kb())
+
+    found = find_streaks(kind, int(n))
     state[c.from_user.id]["streak"] = {"kind": kind, "found": found}
     with_ai = bool(found) and bool(ANTHROPIC_API_KEY)
     chunks = format_streaks(found, kind)
-    if errors:
-        chunks[-1] += "\n⚠️ " + html.escape("; ".join(errors))[:500]
+    chunks[-1] += coverage_note()
     for i, ch in enumerate(chunks):
         kw = {"reply_markup": result_kb(with_ai)} if i == len(chunks) - 1 else {}
         if i == 0:
@@ -528,6 +634,7 @@ async def main():
     if not TOKEN or not API_KEY:
         raise SystemExit("Задай BOT_TOKEN і API_FOOTBALL_KEY")
     bot = Bot(TOKEN)
+    bg_tasks.add(asyncio.create_task(history_loop()))
     await dp.start_polling(bot)
 
 
